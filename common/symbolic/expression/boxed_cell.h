@@ -102,7 +102,7 @@ When the BoxedCell kind is a Constant, then its `value_` directly holds the
 constant value. As bits, an IEEE754 64-bit double looks like
  SEEEEEEE EEEEMMMM MMMMMMMM MMMMMMMM MMMMMMMM MMMMMMMM MMMMMMMM MMMMMMMM
 where S is the sign bit, E are the 11 exponent bits, and M are the 52 mantissa
-bits. The most-significant mantissa bit is the "quiet" bit; we'll call it Q.
+bits.
 
 When the E bits are all 1's, then the floating-point value is non-finite:
 - If M are all zero, then the value is ±infinity (based on the sign bit).
@@ -110,17 +110,34 @@ When the E bits are all 1's, then the floating-point value is non-finite:
 
 Because Expression does not allow NaN values as a Constant (instead, there is a
 cell type ExpressionNaN), we have the opportunity to re-purpose the meaning of
-the NaN bit pattern. We use only _quiet_ NaNs (Q == 1), because arithmetic on a
-signaling NaN (including the speculative arithmetic described above) raises the
-floating-point "invalid" exception flag. That flag is sticky; callers who check
-it (e.g., NumPy, after a ufunc loop) would see spurious errors. Operations on a
-quiet NaN do not raise the flag.
+the NaN bit pattern. Our chosen layout for a non-Constant is:
+ KKKKKKKK KKKKKKKK KKKPPPPP PPPPPPPP PPPPPPPP PPPPPPPP PPPPPPPP PPPPPPPP
+where K is a 19-bit ExpressionKind and P is a 45-bit pointer value. We'll
+explain the encoding of each part in turn:
 
-The layout of a non-Constant is:
- 11111111 1111QKKK KKKPPPPP PPPPPPPP PPPPPPPP PPPPPPPP PPPPPPPP PPPPPPPP
-where the sign bit is always 1, Q is always 1, K are 6 bits of ExpressionKind
-code, and P is a 45-bit pointer value. Because Q is 1, the value cannot be
-mistaken for an infinity (which has Q == 0).
+(1) ExpressionKind
+
+For non-Constant expressions, the upper 19 bits form the ExpressionKind:
+ SEEEEEEE EEEEMMMM MMM(M...)
+ KKKKKKKK KKKKKKKK KKK(P...)
+Because the value must be a NaN, the E's must all be 1 and the most-significant
+mantissa bit will be the "quiet" bit; we'll call it Q:
+ S1111111 1111Qxxx xxx
+We use Q=1 (a "quiet NaN") so that speculative arithmetic (described above) on a
+signaling NaN doesn't raise the sticky floating-point "invalid" exception flag.
+Callers that checks the flag (e.g., NumPy, after a ufunc loop) would otherwise
+see spurious errors. We arbitrarily choose S=1, and therefore our (non-Constant)
+ExpressionKind values always look like:
+ 11111111 11111xxx xxx
+so we have 6 bits (64 distinct values) available to specify the kind.
+
+The upper 19 bits of the stored value are called the "tag". When the tag is less
+than 11111111'11111000'000, then the value is a Constant. Otherwise, the tag is
+exactly the ExpressionKind. That makes get_kind() a single comparison, and
+because is_kind<kind>() compares the full tag against a compile-time constant,
+no dereference of the pointer is needed to determine the kind.
+
+(2) Pointer
 
 The pointer to an ExpressionCell is at least 8-byte aligned (so its lower 3 bits
 are zero), and x86_64 pointers only have 48 significant bits (47 for user space
@@ -133,18 +150,7 @@ for details. The same is true of the nominal AArch64 virtual addresses used on
 macOS (running `sysctl machdep.virtual_address_size` reports 47 on Apple M1),
 and we don't expect to ever compile with "pointer authentication" (i.e., "PAC")
 enabled. (PAC lays claim to the upper bits of the pointer.) Therefore, we store
-`pointer >> 3` in the lowest 45 bits.
-
-The upper 19 bits (sign, exponent, Q, and K) are called the "tag". The numeric
-values of ExpressionKind are chosen to be exactly the tag of a non-Constant, so
-the first non-Constant kind (ExpressionKind::Var) is 0b111'1111'1111'1100'0001
-and the rest follow consecutively. (The tag one below Var is never used.) Any
-smaller tag means the value is a Constant (finite or infinite), because the tag
-of every finite value and infinity is below Var. That makes get_kind() a single
-comparison, and because is_kind<kind>() compares the full tag against a
-compile-time constant, no dereference of the pointer is needed to determine the
-kind.
- */
+`pointer >> 3` in the lowest 45 bits. */
 class BoxedCell {
  public:
   /* Default constructor constructs zero. */
